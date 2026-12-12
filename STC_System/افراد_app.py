@@ -1438,6 +1438,33 @@ def run_afrad_app():
                 "daily_calls_target": float(sal_d_calls),
             }
 
+        # ─── واجهة إعدادات الإهمال والمتابعات ───
+        neglect_params = {}
+        if selected_key == "neglect":
+            st.markdown("---")
+            st.markdown("### ⏰ إعدادات حساب الإهمال")
+            weekend_choice = st.radio(
+                "هل يوجد ويك أند (إجازة الجمعة والسبت)؟",
+                options=[
+                    "نعم — استبعاد الجمعة والسبت من حساب أيام الإهمال",
+                    "لا — حساب جميع الأيام (شامل الجمعة والسبت)",
+                ],
+                index=0,
+                horizontal=True,
+                key="neglect_exclude_weekend",
+                help="عند اختيار (نعم): لا تُحسب أيام الجمعة والسبت ضمن أيام الإهمال؛ فمثلاً يوم الأحد لا يحسب الجمعة والسبت ويبدأ العد من الخميس."
+            )
+            neglect_params["exclude_weekend"] = weekend_choice.startswith("نعم")
+            st.info(
+                "📋 **قواعد الإهمال المطبقة:** "
+                "معاودة الاتصال في وقت لاحق: **1 يوم** | "
+                "واعد (فرعية أخرى): **3 أيام** | "
+                "المتابعة والحالات الإيجابية: **5 أيام** | "
+                "واعد + طلب مهلة: **7 أيام** | "
+                "سداد جزئي: **10 أيام** | "
+                "استبعاد تلقائي لحالات **مغلق** والحالات المستثناة."
+            )
+
         # ─── التحقق من الجاهزية ───
         ready_to_run = True
         for fspec in module_info["files"]:
@@ -1517,7 +1544,10 @@ def run_afrad_app():
 
                     elif task_id == 3:
                         from modules.module3_neglect import NeglectModule
-                        r = NeglectModule().run(portfolio)
+                        r = NeglectModule().run(
+                            portfolio,
+                            exclude_weekend=neglect_params.get("exclude_weekend", True),
+                        )
                         stats.update(r["stats"])
                         writer.write_neglect(r["data"], r["full_analysis"], r["pivot_summary"],
                                              r["pivot_supervisor"], r["pivot_collector"], r["pivot_status"],
