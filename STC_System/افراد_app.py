@@ -1465,6 +1465,50 @@ def run_afrad_app():
                 "استبعاد تلقائي لحالات **مغلق** والحالات المستثناة."
             )
 
+        # ─── واجهة إعدادات العملاء المستهدفة ───
+        target_params = {}
+        if selected_key == "targets":
+            st.markdown("---")
+            st.markdown("### 🎯 إعدادات اختيار العملاء المستهدفة")
+            _target_mode_opts = {
+                "🏛️ مستهدف يوم المواطن (حساب المواطن / يوم 10 / مهلة)": "citizen",
+                "💰 مستهدف الرواتب (أول الشهر / آخر الشهر / الرواتب)": "salary",
+                "🏛️ + 💰 المواطن والرواتب معاً": "citizen_and_salary",
+                "🎯 الشامل (كل المؤشرات الإيجابية والوعود)": "all",
+            }
+            _sel_t_label = st.radio(
+                "اختر نوع الاستهداف المطلوب قبل البدء:",
+                options=list(_target_mode_opts.keys()),
+                index=0,
+                key="targets_mode_radio",
+                help="يتم استبعاد الحالات السلبية (لا يرد / لايرد / مغلق / عدم توصل / رافض / اعتراض / سداد كامل) تلقائياً في جميع الأوضاع."
+            )
+            _t_mode = _target_mode_opts[_sel_t_label]
+            target_params["target_mode"] = _t_mode
+
+            _extra_kw_raw = st.text_input(
+                "➕ كلمات مفتاحية إضافية (اختياري — افصل بينها بفاصلة `،` أو `,`):",
+                value="",
+                key="targets_extra_keywords",
+                placeholder="مثال: يوم 15, مكافأة, بدل سكن",
+            )
+            target_params["extra_keywords"] = [
+                k.strip() for k in _extra_kw_raw.replace("،", ",").split(",") if k.strip()
+            ]
+
+            with st.expander("🔍 عرض الكلمات المفتاحية والاستبعادات التلقائية لهذا الاختيار", expanded=False):
+                from modules.module7_targets import CITIZEN_DAY_KEYWORDS, SALARY_MONTH_KEYWORDS
+                if _t_mode == "citizen":
+                    st.markdown("**🏛️ كلمات مستهدف يوم المواطن:** " + " ، ".join(CITIZEN_DAY_KEYWORDS[:30]) + " ...")
+                elif _t_mode == "salary":
+                    st.markdown("**💰 كلمات مستهدف الرواتب:** " + " ، ".join(SALARY_MONTH_KEYWORDS[:30]) + " ...")
+                elif _t_mode == "citizen_and_salary":
+                    st.markdown("**🏛️ المواطن:** " + " ، ".join(CITIZEN_DAY_KEYWORDS[:18]) + " ...")
+                    st.markdown("**💰 الرواتب:** " + " ، ".join(SALARY_MONTH_KEYWORDS[:18]) + " ...")
+                else:
+                    st.markdown("**🎯 الوضع الشامل:** يشمل كلمات الرواتب، حساب المواطن، الوعود بالسداد، التواريخ، المهل، والورثة/الكفلاء.")
+                st.caption("🚫 الاستبعاد التلقائي الصارم يطبق دائماً على: لا يرد / لايرد / مغلق / بريد صوتي / خارج التغطية / مشغول / عدم توصل / رافض / اعتراض / سداد كامل (في المتابعة أو الحالة الرئيسية أو الفرعية).")
+
         # ─── التحقق من الجاهزية ───
         ready_to_run = True
         for fspec in module_info["files"]:
@@ -1555,7 +1599,13 @@ def run_afrad_app():
 
                     elif task_id == 7:
                         from modules.module7_targets import TargetCustomersModule
-                        r = TargetCustomersModule().run(portfolio, promise, pl.DataFrame())
+                        r = TargetCustomersModule().run(
+                            portfolio,
+                            promise,
+                            pl.DataFrame(),
+                            target_mode=target_params.get("target_mode", "all"),
+                            extra_keywords=target_params.get("extra_keywords"),
+                        )
                         stats.update(r["stats"])
                         writer.write_targets(r["data"], r["pivot_supervisor"])
 
