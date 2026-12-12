@@ -16,12 +16,33 @@ from core.utils import parse_date, get_today, normalize_date_to_iso, normalize_d
 _log = logging.getLogger("Module3_Neglect")
 
 
+def _calc_days_between(fu_d: Optional[date], today_d: date, exclude_weekend: bool) -> int:
+    """حساب عدد الأيام بين تاريخ المتابعة وتاريخ اليوم مع خيار استبعاد عطلة نهاية الأسبوع (الجمعة والسبت)."""
+    if fu_d is None:
+        return 999
+    diff = (today_d - fu_d).days
+    if not exclude_weekend or diff <= 0:
+        return diff
+    full_weeks, rem = divmod(diff, 7)
+    work_days = full_weeks * 5
+    w = fu_d.weekday()  # 0=Mon .. 4=Fri, 5=Sat, 6=Sun
+    for i in range(1, rem + 1):
+        if (w + i) % 7 not in (4, 5):
+            work_days += 1
+    return work_days
+
+
 class NeglectModule:
     DAYS_COL   = "عدد أيام الإهمال"
     STATUS_COL = "حالة الإهمال"
 
-    def run(self, portfolio: pl.DataFrame) -> Dict:
-        _log.info("▶ بدء تحليل الإهمال (Polars) (%d صف)", len(portfolio))
+    def run(
+        self,
+        portfolio: pl.DataFrame,
+        exclude_weekend: bool = True,
+        today_override: Optional[date] = None,
+    ) -> Dict:
+        _log.info("▶ بدء تحليل الإهمال (Polars) (%d صف) | exclude_weekend=%s", len(portfolio), exclude_weekend)
         df = portfolio.clone()
 
         # 1. تحديد أعمدة الإدخال
@@ -45,13 +66,28 @@ class NeglectModule:
         for col_name in [followup_col, dist_col, status_main_col, status_sub_col, collector_col, supervisor_col, note_col]:
             if col_name not in df.columns:
                 df = df.with_columns(pl.lit("").alias(col_name))
-        # ─── استبعاد الحالات الرئيسية والملاحظات المحددة قبل البدء ────────────────────
-        # (عدم توصل - مسجون - اعتراض - متوفي - خروج نهائي - تسوية - مقطوع - الرقم غير صحيح - لا يخص)
+        # ─── استبعاد الحالات الرئيسية والفرعية والملاحظات المحددة قبل البدء ───────────
+        # (عدم توصل - مسجون - اعتراض - متوفي - خروج نهائي - تسوية - مقطوع - الرقم غير صحيح - لا يخص - مغلق)
         if status_main_col in df.columns:
-            exclude_list = ["عدم توصل", "مسجون", "متوفي", "خروج نهائي", "تسوية", "تسويه", "مقطوع", "الرقم غير صحيح", "لا يخص", "لايخص"]
+            exclude_list = [
+                "عدم توصل", "عدم التوصل", "مسجون", "متوفي", "متوفى",
+                "خروج نهائي", "تسوية", "تسويه", "مقطوع",
+                "الرقم غير صحيح", "لا يخص", "لايخص", "مغلق", "مقفول",
+            ]
+            main_clean = pl.col(status_main_col).cast(pl.String).str.strip_chars()
             df = df.filter(
-                ~pl.col(status_main_col).cast(pl.String).str.strip_chars().is_in(exclude_list) &
-                ~pl.col(status_main_col).cast(pl.String).str.contains("اعتراض", literal=True)
+                ~main_clean.is_in(exclude_list) &
+                ~main_clean.str.contains("اعتراض", literal=True) &
+                ~main_clean.str.contains("مغلق", literal=True) &
+                ~main_clean.str.contains("مقفول", literal=True)
+            )
+
+        # استبعاد "مغلق" إذا وردت في الحالة الفرعية
+        if status_sub_col in df.columns:
+            sub_clean = pl.col(status_sub_col).cast(pl.String).str.strip_chars().fill_null("")
+            df = df.filter(
+                ~sub_clean.str.contains("مغلق", literal=True) &
+                ~sub_clean.str.contains("مقفول", literal=True)
             )
 
         # استبعاد من عمود الملاحظة/المتابعة إذا احتوى على: (مقطوع - الرقم غير صحيح - لا يخص)
@@ -114,7 +150,7 @@ class NeglectModule:
             iso_strs = normalize_date_series_to_iso(raw_vals)
             # قيم فارغة "" → None قبل تحويل pl.Date
             iso_with_none = [s if s else None for s in iso_strs]
-            return pl.Series(iso_with_none).str.to_date("%Y-%m-%d", strict=False)
+            return pl.Series(iso_with_none, dtype=pl.String).str.to_date("%Y-%m-%d", strict=False)
 
         fu_date      = get_parsed_date_expr(followup_col)
         dist_date    = get_parsed_date_expr(dist_col)
@@ -124,27 +160,22 @@ class NeglectModule:
         df = df.with_columns(best_date.alias("تاريخ المتابعة (Date)"))
 
         # ─── كولوم 2: تاريخ اليوم — TODAY() ─────────────────────────────────
-        today = get_today()
+        today = today_override if today_override is not None else get_today()
         today_lit = pl.lit(today)
         df = df.with_columns(today_lit.alias("تاريخ اليوم"))
 
-        # ─── كولوم 3: عدد أيام الإهمال = تاريخ اليوم - تاريخ المتابعة (Date) ─
-        days_expr = (
-            pl.when(pl.col("تاريخ المتابعة (Date)").is_null())
-            .then(pl.lit(999))
-            .otherwise((today_lit - pl.col("تاريخ المتابعة (Date)")).dt.total_days())
-            .cast(pl.Int64)
-        )
-        df = df.with_columns(days_expr.alias(self.DAYS_COL))
-
+        # ─── كولوم 3: عدد أيام الإهمال (مع خيار استبعاد الجمعة والسبت) ──────
+        fu_dates_list = df["تاريخ المتابعة (Date)"].to_list()
+        days_list = [_calc_days_between(d, today, exclude_weekend) for d in fu_dates_list]
+        df = df.with_columns(pl.Series(self.DAYS_COL, days_list, dtype=pl.Int64))
 
         # ─── تحديد حالة الإهمال — قواعد الأولوية ────────────────────────────
-        # الأولوية 1: المتابعة تحتوي "معاودة اتصال" → 1 يوم
+        # الأولوية 1: معاودة الاتصال في وقت لاحق / معاودة اتصال (فرعية أو رئيسية أو ملاحظة) → 1 يوم
         # الأولوية 2: سداد جزئي → 10 أيام
         # الأولوية 3: واعد + فرعية "طلب مهلة" → 7 أيام
         # الأولوية 4: واعد + أي فرعية أخرى → 3 أيام
         # الأولوية 5: حالة غير محددة أو فارغة → مهمل فوراً
-        # الأولوية 6: أي حالة أخرى → 5 أيام
+        # الأولوية 6: المتابعة والحالات الإيجابية الأخرى → 5 أيام
 
         days  = pl.col(self.DAYS_COL)
         smain = pl.col(status_main_col).cast(pl.String, strict=False).str.strip_chars()
@@ -165,11 +196,29 @@ class NeglectModule:
             ssub.str.contains("مهلة", literal=True) | ssub.str.contains("مهله", literal=True)
         )
 
-        # الأولوية 1: المتابعة تحتوي على "معاودة اتصال"
-        has_callback = snote.str.contains("معاودة اتصال", literal=True) | snote.str.contains("معاوده اتصال", literal=True)
+        # الأولوية 1: معاودة الاتصال في وقت لاحق / معاودة اتصال (في الفرعية أو الرئيسية أو الملاحظة)
+        def _has_cb(expr: pl.Expr) -> pl.Expr:
+            return (
+                expr.str.contains("معاودة اتصال", literal=True)
+                | expr.str.contains("معاوده اتصال", literal=True)
+                | expr.str.contains("معاودة الاتصال", literal=True)
+                | expr.str.contains("معاوده الاتصال", literal=True)
+            )
+
+        has_callback = _has_cb(smain) | _has_cb(ssub) | _has_cb(snote)
+
+        grace_expr = (
+            pl.when(has_callback).then(pl.lit(1))
+            .when(is_partial).then(pl.lit(10))
+            .when(is_promise_extension).then(pl.lit(7))
+            .when(is_promise_other).then(pl.lit(3))
+            .when(is_empty_status).then(pl.lit(0))
+            .otherwise(pl.lit(5))
+            .cast(pl.Int64)
+        )
 
         status_expr = (
-            # أولوية 1: معاودة اتصال → مهلة يوم واحد
+            # أولوية 1: معاودة الاتصال في وقت لاحق → مهلة يوم واحد
             pl.when(has_callback & (days > 1)).then(pl.lit("مهمل"))
             .when(has_callback).then(pl.lit("غير مهمل"))
 
@@ -188,10 +237,14 @@ class NeglectModule:
             # أولوية 5: حالة فارغة أو غير محددة → مهمل فوراً
             .when(is_empty_status).then(pl.lit("مهمل"))
 
-            # أي حالة أخرى → غير مهمل
+            # أولوية 6: المتابعة والحالات الإيجابية الأخرى → 5 أيام
+            .when(days > 5).then(pl.lit("مهمل"))
             .otherwise(pl.lit("غير مهمل"))
         )
-        df = df.with_columns(status_expr.alias(self.STATUS_COL))
+        df = df.with_columns([
+            grace_expr.alias("مدة السماح"),
+            status_expr.alias(self.STATUS_COL),
+        ])
 
         # ─── سادساً: فصل البيانات إلى شيتين ─────────────────────────────────
         # الشيت الأول: يحتوي على جميع العملاء (مهمل وغير مهمل)
@@ -241,11 +294,12 @@ class NeglectModule:
         not_neglected = full_analysis.filter(pl.col(self.STATUS_COL) == "غير مهمل").height
 
         stats = {
-            "إجمالي العملاء":       total_len,
-            "مهمل":                  neglected,
-            "غير مهمل":             not_neglected,
-            "نسبة الإهمال %":        round(neglected / total_len * 100, 1) if total_len else 0.0,
-            "عتبة الإهمال (أيام)":  5,
+            "إجمالي العملاء":               total_len,
+            "مهمل":                          neglected,
+            "غير مهمل":                     not_neglected,
+            "نسبة الإهمال %":                round(neglected / total_len * 100, 1) if total_len else 0.0,
+            "عتبة الإهمال (أيام)":          5,
+            "استبعاد الويك أند (جمعة وسبت)": "نعم" if exclude_weekend else "لا",
         }
 
         return {
